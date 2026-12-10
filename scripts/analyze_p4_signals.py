@@ -32,7 +32,19 @@ from quantmgmt.signals.groups import (
     validate_asset_groups,
 )
 from quantmgmt.signals.transforms import neutralize_groups
+from quantmgmt.signals.combinations import (
+    equal_weight_combination,
+    ic_weighted_combination,
+)
+from quantmgmt.signals.lookahead import compare_reversal_lookahead
+from quantmgmt.data.factors import load_fama_french_factors
 
+from quantmgmt.signals.factor_analysis import (
+    run_long_short_factor_regressions,
+)
+from quantmgmt.signals.sample_size import (
+    estimate_months_for_positive_t,
+)
 
 # --------------------------------------------------
 # 1. Fixed research configuration
@@ -696,4 +708,391 @@ print(
 print(
     "Excludes weight drift, financing, borrow costs, "
     "execution timing and market impact."
+)
+
+
+
+
+# --------------------------------------------------
+# 19. Signal combinations
+# --------------------------------------------------
+
+print("\n" + "=" * 70)
+print("SIGNAL COMBINATIONS: RESEARCH PERIOD")
+print("=" * 70)
+
+# signal_frames already contains the five raw signals
+# restricted to the research evaluation period.
+
+# Equal-weighted normalized combination.
+combined_ew = equal_weight_combination(
+    signal_frames
+)
+
+# Historical IC-weighted combination.
+# ic_panel contains one-month Rank IC observations.
+# Each IC at date t is only available after t+1.
+combined_ic, historical_weights = (
+    ic_weighted_combination(
+        panels=signal_frames,
+        ic_panel=ic_panel,
+        min_history=24,
+    )
+)
+
+# Reference model.
+momentum_scores = signal_frames["momentum_12_1"]
+
+models = {
+    "momentum_12_1": momentum_scores,
+    "combined_equal_weight": combined_ew,
+    "combined_ic_expanding": combined_ic,
+}
+
+labels = future_returns.loc[combined_ew.index]
+
+# --------------------------------------------------
+# 20. Compare on identical decision dates
+# --------------------------------------------------
+
+model_ics = {}
+
+for name, scores in models.items():
+    model_ics[name] = rank_ic(
+        signals=scores,
+        future_returns=labels,
+        min_assets=MIN_ASSETS,
+    )
+
+ic_comparison = pd.DataFrame(model_ics)
+
+# Common dates: all three models have defined IC.
+common_ic = ic_comparison.dropna()
+
+print("\nCOMMON EVALUATION PERIOD")
+print("First month:", common_ic.index.min())
+print("Last month:", common_ic.index.max())
+print("Valid months:", len(common_ic))
+
+summary_rows = []
+
+for name in models:
+    ic = common_ic[name]
+
+    basic = summarize_ic(ic)
+    robust = summarize_ic_hac(
+        ic,
+        max_lags=3,
+    )
+
+    summary_rows.append({
+        "model": name,
+        "mean_ic": basic["ic_mean"],
+        "icir_annual": basic["icir_annual"],
+        "t_hac": robust["t_stat_hac"],
+        "positive_fraction": basic["positive_fraction"],
+        "n_months": int(basic["n_periods"]),
+    })
+
+combined_summary = pd.DataFrame(
+    summary_rows
+).set_index("model")
+
+print("\nCOMBINED SIGNAL RANK IC")
+print(combined_summary.round(5).to_string())
+
+
+# --------------------------------------------------
+# 21. Paired improvement tests
+# --------------------------------------------------
+
+print("\nPAIRED IC IMPROVEMENT VS MOMENTUM")
+
+for name in [
+    "combined_equal_weight",
+    "combined_ic_expanding",
+]:
+    difference = (
+        common_ic[name]
+        - common_ic["momentum_12_1"]
+    )
+
+    stats = summarize_ic_hac(
+        difference,
+        max_lags=3,
+    )
+    print("HAC stats:", stats.to_dict())
+
+    print(
+        f"{name}: "
+        f"mean_diff={stats['ic_mean']:.5f}, "
+        f"t_hac={stats['t_stat_hac']:.4f}"
+    )
+
+
+# --------------------------------------------------
+# 22. Inspect historical weights
+# --------------------------------------------------
+
+print("\nIC-BASED WEIGHT AVAILABILITY")
+
+valid_weight_rows = historical_weights.dropna(
+    how="all"
+)
+
+print("First valid date:", valid_weight_rows.index.min())
+print("Valid months:", len(valid_weight_rows))
+
+print("\nFINAL RESEARCH WEIGHTS")
+print(
+    valid_weight_rows.tail(1)
+    .T.round(4)
+    .to_string()
+)
+
+
+# --------------------------------------------------
+# 23. Economic evaluation
+# --------------------------------------------------
+
+economic_rows = []
+
+for name, scores in models.items():
+    q = quintile_returns(
+        signals=scores,
+        future_returns=labels,
+        min_assets=MIN_ASSETS,
+    )
+
+    turnover = signal_turnover(
+        scores,
+        min_assets=MIN_ASSETS,
+    )["target_turnover"]
+
+    # Align to common IC dates.
+    gross = q.loc[common_ic.index, "LS"]
+    turnover = turnover.loc[common_ic.index]
+
+    for cost_bps in [0, 5, 10]:
+        net = apply_turnover_costs(
+            gross_returns=gross,
+            target_turnover=turnover,
+            cost_bps=cost_bps,
+        )
+
+        valid = net.dropna(subset=["net"])
+
+        economic_rows.append({
+            "model": name,
+            "cost_bps": cost_bps,
+            "gross_mean": valid["gross"].mean(),
+            "net_mean": valid["net"].mean(),
+            "turnover_mean": valid["turnover"].mean(),
+            "n_months": len(valid),
+        })
+
+economic_summary = pd.DataFrame(economic_rows)
+
+print("\nCOMBINED SIGNAL ECONOMIC COMPARISON")
+print(
+    economic_summary.round(6).to_string(index=False)
+)
+
+print(
+    "\nGross and net returns are research approximations."
+)
+print(
+    "Execution, weight drift, financing and borrow "
+    "costs remain outside this model."
+)
+
+
+
+
+# --------------------------------------------------
+# 24. Deliberate look-ahead experiment
+# --------------------------------------------------
+
+print("\n" + "=" * 70)
+print("DELIBERATE LOOK-AHEAD EXPERIMENT")
+print("=" * 70)
+
+reversal_scores = signal_frames["reversal_1m"]
+labels = future_returns.loc[reversal_scores.index]
+
+experiment = compare_reversal_lookahead(
+    reversal_scores,
+    labels,
+    min_assets=MIN_ASSETS,
+)
+
+paired = experiment.dropna()
+
+correct = summarize_ic(paired["correct_ic"])
+leaked = summarize_ic(paired["leaked_ic"])
+
+print("Common valid months:", len(paired))
+print("Correct mean IC:", round(correct["ic_mean"], 6))
+print("Leaked mean IC:", round(leaked["ic_mean"], 6))
+print(
+    "Absolute IC inflation:",
+    round(
+        abs(leaked["ic_mean"]) - abs(correct["ic_mean"]),
+        6,
+    ),
+)
+
+print(
+    "\nWARNING: leaked signal uses future information."
+)
+print(
+    "These results demonstrate invalid backtesting, "
+    "not genuine predictability."
+)
+
+
+
+
+# --------------------------------------------------
+# 25. Factor attribution: adaptive momentum
+# --------------------------------------------------
+
+print("\n" + "=" * 70)
+print("ADAPTIVE MOMENTUM: FACTOR REGRESSION")
+print("=" * 70)
+
+# Download historical factor returns.
+factor_data = load_fama_french_factors(
+    start="2010-01-01"
+)
+
+# Strictly exclude reserved observations.
+factor_data = factor_data.loc[
+    factor_data.index < "2023-01-01"
+].copy()
+
+# Reference and original proposed strategy.
+factor_models = {
+    "momentum_12_1": signal_frames[
+        "momentum_12_1"
+    ],
+    "adaptive_risk_momentum": signal_frames[
+        "adaptive_risk_momentum"
+    ],
+}
+
+for model_name, scores in factor_models.items():
+
+    labels = future_returns.loc[scores.index]
+
+    q = quintile_returns(
+        signals=scores,
+        future_returns=labels,
+        min_assets=MIN_ASSETS,
+    )
+
+    # The LS series is dated at decision month t.
+    # The adapter shifts it to realization month t+1.
+    ls_returns = q["LS"].dropna()
+
+    regression_table = run_long_short_factor_regressions(
+        decision_date_returns=ls_returns,
+        factors=factor_data,
+    )
+
+    print(f"\nSIGNAL: {model_name}")
+
+    selected_columns = [
+        "alpha_annual",
+        "alpha_tstat",
+        "adj_r_squared",
+        "n_obs",
+    ]
+
+    print(
+        regression_table[selected_columns]
+        .round(5)
+        .to_string()
+    )
+
+    print("\nFactor exposures:")
+    beta_columns = [
+        col for col in regression_table.columns
+        if col.startswith("beta_")
+    ]
+
+    print(
+        regression_table[beta_columns]
+        .round(4)
+        .to_string()
+    )
+
+print(
+    "\nOLS standard errors; gross research returns."
+)
+print(
+    "Zero-net-investment spread convention; "
+    "financing and borrow costs excluded."
+)
+
+
+
+
+# --------------------------------------------------
+# 26. Exploratory sample-size requirements
+# --------------------------------------------------
+
+print("\n" + "=" * 70)
+print("SAMPLE SIZE REQUIRED FOR POSITIVE T = 2")
+print("=" * 70)
+
+sample_rows = []
+
+for signal in signals:
+    scores = signal_frames[signal.name]
+    labels = future_returns.loc[scores.index]
+
+    ic = rank_ic(
+        scores,
+        labels,
+        min_assets=MIN_ASSETS,
+    )
+
+   
+    stats = summarize_ic_hac(
+        ic,
+        max_lags=3,
+    )
+
+    observed_n = int(stats["n_periods"])
+
+    required_n = estimate_months_for_positive_t(
+        mean_ic=float(stats["ic_mean"]),
+        observed_t=float(stats["t_stat_hac"]),
+        observed_months=observed_n,
+    )
+
+    sample_rows.append({
+        "signal": signal.name,
+        "mean_ic": stats["ic_mean"],
+        "observed_t_hac": stats["t_stat_hac"],
+        "observed_months": observed_n,
+        "required_months": required_n,
+        "additional_months": required_n - observed_n,
+    })
+
+
+sample_table = pd.DataFrame(
+    sample_rows
+).set_index("signal")
+
+print(sample_table.round(3).to_string())
+
+print(
+    "\nExploratory extrapolation only. "
+    "Assumes stable IC and dependence structure."
+)
+print(
+    "Not a formal power calculation or a guarantee "
+    "of future statistical significance."
 )
